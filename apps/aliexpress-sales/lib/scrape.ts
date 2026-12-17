@@ -121,8 +121,83 @@ function parseDateRange(
   };
 }
 
-export function parseSalesPage(html: string): ParsedSalesPage {
+function sortEvents(events: SaleEvent[]): SaleEvent[] {
+  return events.sort(
+    (left, right) =>
+      left.startDate.localeCompare(right.startDate) ||
+      left.endDate.localeCompare(right.endDate) ||
+      left.name.localeCompare(right.name),
+  );
+}
+
+function localDateTime(value: string | undefined): Date {
+  const match = /^(20\d{2})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d[+-]\d{2}:\d{2}$/.exec(value ?? "");
+  if (!match) {
+    throw new Error(`Invalid market-local date: ${value ?? "(missing)"}`);
+  }
+  // An all-day event belongs to the displayed market date, not the UTC date.
+  return utcDate(Number(match[1]), Number(match[2]), Number(match[3]));
+}
+
+export function parseSalesPage(html: string, expectedMarket?: string): ParsedSalesPage {
   const $ = load(html);
+  if (expectedMarket) {
+    const market = $("#calendar-market");
+    if (
+      market.attr("data-selected-timezone-market") !== expectedMarket ||
+      market.find("option[selected]").attr("value") !== expectedMarket
+    ) {
+      throw new Error(`Source did not select the ${expectedMarket} sales calendar`);
+    }
+
+    const yearMatch = /^AliExpress Sales Calendar (20\d{2})$/i.exec(
+      $("#calendar-title").text().replace(/\s+/g, " ").trim(),
+    );
+    if (!yearMatch) throw new Error("Could not determine sales calendar year");
+    const year = Number(yearMatch[1]);
+
+    const events = new Map<string, SaleEvent>();
+    // The archive and next-year forecasts are separate sections, not this schedule.
+    $("#schedule table tr[data-calendar-row]").each((_, element) => {
+      const row = $(element);
+      const state = row.attr("data-calendar-state");
+      if (state === "forecast") return;
+      if (state !== "ended" && state !== "active" && state !== "planned") {
+        throw new Error(`Unexpected sales calendar state: ${state}`);
+      }
+
+      const id = row.attr("data-event-id");
+      const name = row.find(".scal-name").text().replace(/\s+/g, " ").trim();
+      if (!id?.startsWith(`${expectedMarket.toLowerCase()}-`) || !name) {
+        throw new Error("Sales calendar row has a missing name or wrong market ID");
+      }
+      const mainPhase = row.find(".scal-main-phase");
+      const times = mainPhase.find("time");
+      const start = localDateTime(
+        (mainPhase.length ? times.first() : row.find(".scal-start time")).attr("datetime"),
+      );
+      const end = localDateTime(
+        (mainPhase.length ? times.eq(1) : row.find(".scal-end time")).attr("datetime"),
+      );
+      // Cross-month events may appear in two tables, but must agree.
+      if (start.getUTCFullYear() !== year) {
+        throw new Error(`Sales calendar row is outside ${year}: ${name}`);
+      }
+      const event = {
+        name,
+        startDate: compactDate(start),
+        endDate: compactDate(new Date(end.getTime() + DAY_MS)),
+      };
+      const existing = events.get(id);
+      if (existing && !sameEventContent(existing, event)) {
+        throw new Error(`Conflicting sales calendar rows for ${id}`);
+      }
+      events.set(id, event);
+    });
+
+    if (events.size === 0) throw new Error("Sales calendar table contains no events");
+    return { year, events: sortEvents([...events.values()]) };
+  }
   const heading = $("h1").first().text().replace(/\s+/g, " ").trim();
   const yearMatch = /sales calendar for\s+(20\d{2})/i.exec(heading);
   if (!yearMatch) {
@@ -167,21 +242,59 @@ export function parseSalesPage(html: string): ParsedSalesPage {
     throw new Error("Sales calendar table contains no events");
   }
 
-  events.sort(
-    (left, right) =>
-      left.startDate.localeCompare(right.startDate) ||
-      left.endDate.localeCompare(right.endDate) ||
-      left.name.localeCompare(right.name),
-  );
-
-  return { year, events };
+  return { year, events: sortEvents(events) };
 }
 
-export function validateCandidate(
+// The new source is not a drop-in replacement for the previously published
+// year. Keep history and never treat a missing row as a cancellation.
+export function reconcileGermanSales(
   previous: readonly SaleEvent[],
-  candidate: readonly SaleEvent[],
+  parsed: ParsedSalesPage,
   now: Date,
-): ValidationReport {
+): readonly SaleEvent[] {
+  if (parsed.year !== Number(previous[0]?.startDate.slice(0, 4))) {
+    return parsed.events; // The normal validator still governs year rollover.
+  }
+  validateEventRows(parsed.events);
+  if (
+    parsed.events.length < Math.ceil(previous.length * 0.6) ||
+    parsed.events.length > Math.max(previous.length * 2, 60) ||
+    overlapCount(previous, parsed.events, exactKey) / previous.length < 0.5
+  ) {
+    throw new Error("German source is incomplete or does not match the published calendar");
+  }
+
+  const month = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Europe/Berlin",
+    year: "numeric",
+    month: "2-digit",
+  }).format(now).replace("-", "");
+  const merged = [...previous];
+  for (const event of parsed.events) {
+    if (event.startDate.slice(0, 6) < month) continue;
+    const key = recognizableKey(event);
+    const matches = previous.filter((entry) => recognizableKey(entry) === key);
+    if (
+      matches.length > 1 ||
+      parsed.events.filter((entry) => recognizableKey(entry) === key).length > 1
+    ) {
+      throw new Error(`Ambiguous sales calendar identity: ${key}`);
+    }
+    const existing = matches[0];
+    if (existing) {
+      // Preserve the published name as well as the month (both contribute to the UID).
+      merged[merged.indexOf(existing)] = { ...event, name: existing.name };
+    } else if (!previous.some((entry) =>
+      normalizeEventName(entry.name) === normalizeEventName(event.name) &&
+      entry.startDate < event.endDate && event.startDate < entry.endDate
+    )) {
+      merged.push(event);
+    }
+  }
+  return sortEvents(merged);
+}
+
+function validateEventRows(candidate: readonly SaleEvent[]): void {
   if (candidate.length === 0) {
     throw new Error("Candidate calendar is empty");
   }
@@ -203,6 +316,15 @@ export function validateCandidate(
     }
     duplicateKeys.add(key);
   }
+
+}
+
+export function validateCandidate(
+  previous: readonly SaleEvent[],
+  candidate: readonly SaleEvent[],
+  now: Date,
+): ValidationReport {
+  validateEventRows(candidate);
 
   const candidateYears = new Set(
     candidate.map((event) => Number(event.startDate.slice(0, 4))),

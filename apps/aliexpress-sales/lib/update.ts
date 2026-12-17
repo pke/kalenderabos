@@ -5,13 +5,14 @@ import {
   diffEvents,
   eventsEqual,
   parseSalesPage,
+  reconcileGermanSales,
   renderEventsModule,
   validateCandidate,
   type EventDiff,
   type ValidationReport,
 } from "./scrape.js";
 
-export const SALES_URL = "https://en.ali-shop.net/sales";
+export const SALES_URL = "https://en.ali-shop.net/sales?country=DE";
 const MIN_HTML_BYTES = 1_000;
 const MAX_HTML_BYTES = 2_000_000;
 
@@ -106,35 +107,39 @@ export async function updateCalendar(
 ): Promise<UpdateResult> {
   const fetchPage = options.fetchPage ?? fetchSalesPage;
   const html = await fetchPage(options.sourceUrl);
-  const parsed = parseSalesPage(html);
+  const market = new URL(options.sourceUrl).searchParams.get("country") ?? undefined;
+  const parsed = parseSalesPage(html, market);
+  const candidate = market === "DE"
+    ? reconcileGermanSales(options.previousEvents, parsed, options.now)
+    : parsed.events;
   const validation = validateCandidate(
     options.previousEvents,
-    parsed.events,
+    candidate,
     options.now,
   );
-  const diff = diffEvents(options.previousEvents, parsed.events);
-  const eventDataChanged = !eventsEqual(options.previousEvents, parsed.events);
+  const diff = diffEvents(options.previousEvents, candidate);
+  const eventDataChanged = !eventsEqual(options.previousEvents, candidate);
   const existingCalendar = await readExistingFile(options.calendarPath);
   const calendarIsCurrent =
     existingCalendar !== undefined &&
-    calendarMatchesEvents(existingCalendar, parsed.events);
+    calendarMatchesEvents(existingCalendar, candidate);
 
   if (!eventDataChanged && calendarIsCurrent) {
     return {
       changed: false,
-      eventCount: parsed.events.length,
+      eventCount: candidate.length,
       diff,
       validation,
     };
   }
 
-  const calendar = generateICal(parsed.events, options.now);
+  const calendar = generateICal(candidate, options.now);
   const veventCount = calendar
     .split("\r\n")
     .filter((line) => line === "BEGIN:VEVENT").length;
-  if (veventCount !== parsed.events.length) {
+  if (veventCount !== candidate.length) {
     throw new Error(
-      `Generated ${veventCount} VEVENT blocks for ${parsed.events.length} events`,
+      `Generated ${veventCount} VEVENT blocks for ${candidate.length} events`,
     );
   }
 
@@ -143,7 +148,7 @@ export async function updateCalendar(
   try {
     if (eventDataChanged) {
       const eventsModule = renderEventsModule(
-        parsed.events,
+        candidate,
         options.sourceUrl,
         options.now,
       );
@@ -165,7 +170,7 @@ export async function updateCalendar(
 
   return {
     changed: true,
-    eventCount: parsed.events.length,
+    eventCount: candidate.length,
     diff,
     validation,
   };

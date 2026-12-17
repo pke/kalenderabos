@@ -4,12 +4,17 @@ Subscribable iCalendar feed of AliExpress promotional events, published at
 `https://kalenderabos.de/aesales/`.
 
 ```bash
-pnpm build
-pnpm test
-pnpm update
+pnpm run build
+pnpm run test
+pnpm run update
 ```
 
 Source assets live in `public/`. The website and `aesales.ics` are generated in
-`www/`. The feed is published at `https://kalenderabos.de/aesales.ics`. Sale
-data is read from `https://en.ali-shop.net/sales` and
-validated against the last known-good event set before it is accepted.
+`www/`. The feed is published at `https://kalenderabos.de/aesales.ics`.
+
+The updater requires the Germany market at `https://en.ali-shop.net/sales?country=DE`.
+Dates are all-day in the source market, with the ICS end date exclusive. The
+updater ignores warm-ups and forecasts. For the same year, it applies the
+current Berlin month and later, keeps published history and missing entries,
+and validates the result before writing either output. A next-year schedule
+must pass the existing rollover checks before replacing the current year.

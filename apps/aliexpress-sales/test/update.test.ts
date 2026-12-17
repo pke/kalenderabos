@@ -12,6 +12,8 @@ import {
   updateCalendar,
 } from "../lib/update.js";
 
+const LEGACY_URL = new URL("/sales", SALES_URL).href;
+
 const fixture = await readFile(
   new URL("./fixtures/sales-2026.html", import.meta.url),
   "utf8",
@@ -84,7 +86,7 @@ test("updateCalendar leaves both files unchanged when validation fails", async (
       updateCalendar({
         previousEvents,
         now: new Date("2026-09-01T06:00:00Z"),
-        sourceUrl: SALES_URL,
+        sourceUrl: LEGACY_URL,
         eventsPath,
         calendarPath,
         fetchPage: async () =>
@@ -115,7 +117,7 @@ test("updateCalendar does not rewrite files when events are unchanged", async ()
     const result = await updateCalendar({
       previousEvents,
       now: new Date("2026-09-01T06:00:00Z"),
-      sourceUrl: SALES_URL,
+      sourceUrl: LEGACY_URL,
       eventsPath,
       calendarPath,
       fetchPage: async () => fixture,
@@ -140,7 +142,7 @@ test("updateCalendar repairs an empty feed even when events are unchanged", asyn
     const result = await updateCalendar({
       previousEvents,
       now: new Date("2026-09-01T06:00:00Z"),
-      sourceUrl: SALES_URL,
+      sourceUrl: LEGACY_URL,
       eventsPath,
       calendarPath,
       fetchPage: async () => fixture,
@@ -174,7 +176,7 @@ test("updateCalendar writes both validated outputs and reports changes", async (
     const result = await updateCalendar({
       previousEvents,
       now: new Date("2026-09-01T06:00:00Z"),
-      sourceUrl: SALES_URL,
+      sourceUrl: LEGACY_URL,
       eventsPath,
       calendarPath,
       fetchPage: async () => fixture,
