@@ -11,6 +11,7 @@ const MAX_EVENT_DAYS = 45;
 export interface ParsedSalesPage {
   year: number;
   events: SaleEvent[];
+  nextYearEvents?: SaleEvent[];
 }
 
 export interface ValidationReport {
@@ -156,47 +157,58 @@ export function parseSalesPage(html: string, expectedMarket?: string): ParsedSal
     if (!yearMatch) throw new Error("Could not determine sales calendar year");
     const year = Number(yearMatch[1]);
 
-    const events = new Map<string, SaleEvent>();
-    // The archive and next-year forecasts are separate sections, not this schedule.
-    $("#schedule table tr[data-calendar-row]").each((_, element) => {
-      const row = $(element);
-      const state = row.attr("data-calendar-state");
-      if (state === "forecast") return;
-      if (state !== "ended" && state !== "active" && state !== "planned") {
-        throw new Error(`Unexpected sales calendar state: ${state}`);
-      }
+    function readRows(selector: string, idAttribute: string, rowYear: number): SaleEvent[] {
+      const events = new Map<string, SaleEvent>();
+      $(selector).each((_, element) => {
+        const row = $(element);
+        const state = row.attr("data-calendar-state");
+        if (state === "forecast") return; // Estimated dates are never imported.
+        if (!["ended", "active", "planned", "warmup"].includes(state ?? "")) {
+          throw new Error(`Unexpected sales calendar state: ${state}`);
+        }
+        // Only confirmed, not historical, entries from the adjacent-year preview.
+        if (idAttribute === "data-forecast-event" && state === "ended") return;
+        const id = row.attr(idAttribute);
+        const name = row.find(".scal-name").text().replace(/\s+/g, " ").trim();
+        if (!id?.startsWith(`${expectedMarket!.toLowerCase()}-`) || !name) {
+          throw new Error("Sales calendar row has a missing name or wrong market ID");
+        }
+        const mainPhase = row.find(".scal-main-phase");
+        const times = mainPhase.find("time");
+        if (state === "warmup" && !mainPhase.length) {
+          throw new Error("Warm-up row has no sale phase");
+        }
+        const start = localDateTime(
+          (mainPhase.length ? times.first() : row.find(".scal-start time")).attr("datetime"),
+        );
+        const end = localDateTime(
+          (mainPhase.length ? times.eq(1) : row.find(".scal-end time")).attr("datetime"),
+        );
+        if (start.getUTCFullYear() !== rowYear) {
+          throw new Error(`Sales calendar row is outside ${rowYear}: ${name}`);
+        }
+        const event = {
+          name,
+          startDate: compactDate(start),
+          endDate: compactDate(new Date(end.getTime() + DAY_MS)),
+        };
+        const existing = events.get(id);
+        if (existing && !sameEventContent(existing, event)) {
+          throw new Error(`Conflicting sales calendar rows for ${id}`);
+        }
+        events.set(id, event);
+      });
+      return sortEvents([...events.values()]);
+    }
 
-      const id = row.attr("data-event-id");
-      const name = row.find(".scal-name").text().replace(/\s+/g, " ").trim();
-      if (!id?.startsWith(`${expectedMarket.toLowerCase()}-`) || !name) {
-        throw new Error("Sales calendar row has a missing name or wrong market ID");
-      }
-      const mainPhase = row.find(".scal-main-phase");
-      const times = mainPhase.find("time");
-      const start = localDateTime(
-        (mainPhase.length ? times.first() : row.find(".scal-start time")).attr("datetime"),
-      );
-      const end = localDateTime(
-        (mainPhase.length ? times.eq(1) : row.find(".scal-end time")).attr("datetime"),
-      );
-      // Cross-month events may appear in two tables, but must agree.
-      if (start.getUTCFullYear() !== year) {
-        throw new Error(`Sales calendar row is outside ${year}: ${name}`);
-      }
-      const event = {
-        name,
-        startDate: compactDate(start),
-        endDate: compactDate(new Date(end.getTime() + DAY_MS)),
-      };
-      const existing = events.get(id);
-      if (existing && !sameEventContent(existing, event)) {
-        throw new Error(`Conflicting sales calendar rows for ${id}`);
-      }
-      events.set(id, event);
-    });
-
-    if (events.size === 0) throw new Error("Sales calendar table contains no events");
-    return { year, events: sortEvents([...events.values()]) };
+    const events = readRows("#schedule table tr[data-calendar-row]", "data-event-id", year);
+    if (!events.length) throw new Error("Sales calendar table contains no events");
+    const nextYearEvents = readRows(
+      "#forecast-preview section[data-forecast-month] table tr[data-forecast-event]",
+      "data-forecast-event",
+      year + 1,
+    );
+    return { year, events, ...(nextYearEvents.length ? { nextYearEvents } : {}) };
   }
   const heading = $("h1").first().text().replace(/\s+/g, " ").trim();
   const yearMatch = /sales calendar for\s+(20\d{2})/i.exec(heading);
@@ -292,6 +304,108 @@ export function reconcileGermanSales(
     }
   }
   return sortEvents(merged);
+}
+
+// German schedules are published incrementally around New Year. Keep the
+// existing full-year validator for the original year and legacy sources;
+// this separate path can only append confirmed near-term rows or revise a
+// matching not-yet-started sale, never remove an event or replace a year.
+export function prepareGermanUpdate(
+  previous: readonly SaleEvent[],
+  parsed: ParsedSalesPage,
+  now: Date,
+): { candidate: readonly SaleEvent[]; validation: ValidationReport } {
+  const localDay = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(now).replaceAll("-", "");
+  const year = Number(localDay.slice(0, 4));
+  const month = localDay.slice(0, 6);
+  const nextMonth = compactDate(new Date(Date.UTC(year, Number(month.slice(4)), 1))).slice(0, 6);
+  if (parsed.year < year - 1 || parsed.year > year + 1 ||
+      (parsed.year === year + 1 && !nextMonth.startsWith(String(year + 1)))) {
+    throw new Error("German schedule year is unrelated to the Berlin calendar month");
+  }
+
+  validateEventRows(parsed.events);
+  const earliest = previous[0] ? Number(previous[0].startDate.slice(0, 4)) : parsed.year;
+  const baseline = previous.filter((event) => event.startDate.startsWith(String(earliest)));
+  let candidate = [...previous];
+  let baselineValidation: ValidationReport | undefined;
+  if (!previous.length) {
+    // A partial schedule must not bootstrap an empty feed.
+    baselineValidation = validateCandidate([], parsed.events, now);
+    candidate = [...parsed.events];
+  } else if (parsed.year === earliest && parsed.year === year) {
+    const reconciled = reconcileGermanSales(baseline, parsed, now);
+    baselineValidation = validateCandidate(baseline, reconciled, now);
+    candidate = [...reconciled, ...previous.filter((event) => !event.startDate.startsWith(String(earliest)))];
+  }
+
+  const sources = [
+    { year: parsed.year, events: parsed.events },
+    { year: parsed.year + 1, events: parsed.nextYearEvents ?? [] },
+  ];
+  const eligible = sources.filter((source) =>
+    source.year > earliest && source.year >= year && source.year <= Number(nextMonth.slice(0, 4)),
+  );
+  if (!baselineValidation && !eligible.some((source) => source.year === year && source.events.length) &&
+      !(parsed.year === year + 1 && eligible.some((source) => source.events.length))) {
+    throw new Error("German source has no confirmed schedule for the current year");
+  }
+
+  let incrementalCount = 0;
+  let incrementalAdded = 0;
+  for (const source of eligible) {
+    if (!source.events.length) continue;
+    validateEventRows(source.events);
+    const nearTerm = source.events.filter((event) => {
+      if (!event.startDate.startsWith(String(source.year))) throw new Error("Unexpected incremental source year");
+      const eventMonth = event.startDate.slice(0, 6);
+      return eventMonth >= month && eventMonth <= nextMonth;
+    });
+    incrementalCount += nearTerm.length;
+    if (incrementalCount > 24) throw new Error("Implausible incremental sales count");
+    const seen = new Set<string>();
+    for (const event of nearTerm) {
+      const key = recognizableKey(event);
+      if (seen.has(key)) throw new Error(`Ambiguous sales calendar identity: ${key}`);
+      seen.add(key);
+      const matches = candidate.filter((entry) => recognizableKey(entry) === key);
+      if (matches.length > 1) throw new Error(`Ambiguous sales calendar identity: ${key}`);
+      const existing = matches[0];
+      if (existing) {
+        if (existing.startDate > localDay && event.startDate > localDay) {
+          candidate[candidate.indexOf(existing)] = { ...event, name: existing.name };
+        }
+      } else if (!candidate.some((entry) =>
+        normalizeEventName(entry.name) === normalizeEventName(event.name) &&
+        entry.startDate < event.endDate && event.startDate < entry.endDate
+      )) {
+        candidate.push(event);
+        incrementalAdded += 1;
+      }
+    }
+  }
+
+  if (!baselineValidation && !incrementalCount) {
+    throw new Error("German source has no confirmed near-term sales");
+  }
+  if (!candidate.length) throw new Error("Candidate calendar is empty");
+  validateEventRows(candidate);
+  const diff = diffEvents(previous, candidate);
+  if (diff.removed.length || incrementalAdded > 24) {
+    throw new Error("Incremental calendar may not remove events or grow implausibly");
+  }
+  return {
+    candidate: sortEvents(candidate),
+    validation: {
+      candidateYear: Number(candidate.map((event) => event.startDate.slice(0, 4)).sort().at(-1)),
+      exactRatio: previous.length ? overlapCount(previous, candidate, exactKey) / previous.length : 0,
+      recognizableRatio: previous.length ? overlapCount(previous, candidate, recognizableKey) / previous.length : 0,
+      rollover: candidate.some((event) => Number(event.startDate.slice(0, 4)) >
+        Math.max(earliest, ...previous.map((old) => Number(old.startDate.slice(0, 4))))),
+    },
+  };
 }
 
 function validateEventRows(candidate: readonly SaleEvent[]): void {

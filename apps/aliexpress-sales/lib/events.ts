@@ -4,7 +4,7 @@ export interface SaleEvent {
   endDate: string; // YYYYMMDD (exclusive for iCal)
 }
 
-// Generated from https://en.ali-shop.net/sales?country=DE on 2026-12-17
+// Generated from https://en.ali-shop.net/sales?country=DE on 2026-12-30
 export const events: SaleEvent[] = [
   { name: "Choice Day + New Year Deals", startDate: "20260101", endDate: "20260108" },
   { name: "Winter Sale", startDate: "20260112", endDate: "20260119" },
@@ -46,4 +46,8 @@ export const events: SaleEvent[] = [
   { name: "Snowfall Offers", startDate: "20261215", endDate: "20261219" },
   { name: "Brand Day", startDate: "20261220", endDate: "20261224" },
   { name: "PayDay", startDate: "20261225", endDate: "20261230" },
+  { name: "Local Day", startDate: "20270101", endDate: "20270108" },
+  { name: "Winter Sale", startDate: "20270111", endDate: "20270118" },
+  { name: "End-of-Season Sale", startDate: "20270118", endDate: "20270123" },
+  { name: "Brand Day", startDate: "20270125", endDate: "20270128" },
 ];

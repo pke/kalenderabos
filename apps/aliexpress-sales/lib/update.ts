@@ -5,7 +5,7 @@ import {
   diffEvents,
   eventsEqual,
   parseSalesPage,
-  reconcileGermanSales,
+  prepareGermanUpdate,
   renderEventsModule,
   validateCandidate,
   type EventDiff,
@@ -109,14 +109,9 @@ export async function updateCalendar(
   const html = await fetchPage(options.sourceUrl);
   const market = new URL(options.sourceUrl).searchParams.get("country") ?? undefined;
   const parsed = parseSalesPage(html, market);
-  const candidate = market === "DE"
-    ? reconcileGermanSales(options.previousEvents, parsed, options.now)
-    : parsed.events;
-  const validation = validateCandidate(
-    options.previousEvents,
-    candidate,
-    options.now,
-  );
+  const { candidate, validation } = market === "DE"
+    ? prepareGermanUpdate(options.previousEvents, parsed, options.now)
+    : { candidate: parsed.events, validation: validateCandidate(options.previousEvents, parsed.events, options.now) };
   const diff = diffEvents(options.previousEvents, candidate);
   const eventDataChanged = !eventsEqual(options.previousEvents, candidate);
   const existingCalendar = await readExistingFile(options.calendarPath);
