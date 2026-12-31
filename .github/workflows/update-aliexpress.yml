@@ -32,7 +32,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Update and validate calendar
-        run: pnpm --filter @kalenderabos/aliexpress-sales update
+        run: pnpm --filter @kalenderabos/aliexpress-sales run update
       - name: Test AliExpress calendar
         run: pnpm --filter @kalenderabos/aliexpress-sales test
       - name: Build AliExpress calendar
